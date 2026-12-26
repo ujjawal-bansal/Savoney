@@ -8,19 +8,18 @@ A personal finance platform for tracking income, spending, budgets and savings g
   <img alt="Node" src="https://img.shields.io/badge/Node-22-5fa04e?logo=node.js&logoColor=white">
   <img alt="Express" src="https://img.shields.io/badge/Express-5-000000?logo=express&logoColor=white">
   <img alt="MongoDB" src="https://img.shields.io/badge/MongoDB-8-47a248?logo=mongodb&logoColor=white">
-  <img alt="Tests" src="https://img.shields.io/badge/tests-230%20passing-16a34a">
 </p>
 
 ---
 
 ## What it does
 
-- **Ledger** — income and expense transactions with categories, tags, notes, recurrence, full-text search, faceted filtering, sorting and pagination
+- **Ledger** — income and expense transactions with categories, tags, notes, recurrence, case-insensitive substring search, faceted filtering, sorting and pagination
 - **Budgets** — per-category spending limits with live spend, burn-rate projection, a safe daily allowance, and at-risk/over-budget states
 - **Goals** — savings targets with contributions, withdrawals, and the monthly amount needed to hit a deadline
 - **Analytics** — aggregated totals, savings rate, period-over-period deltas, category breakdowns and bucketed trends over any date range
-- **CSV import/export** — round-trippable, with per-row error reporting so one malformed line doesn't sink a 500-row import
-- **Accounts** — registration, rotating sessions, password change, global sign-out, emailed password recovery, data reset and account deletion
+- **CSV import/export** — export the ledger and import transactions with row-level error reporting
+- **Accounts** — registration, rotating sessions, password change, global sign-out, password recovery with optional SMTP delivery, data reset and account deletion
 
 ---
 
@@ -28,55 +27,40 @@ A personal finance platform for tracking income, spending, budgets and savings g
 
 The parts of this project worth reading, and why they are the way they are.
 
-### Money is never a floating-point number
+### Money in minor units
 
-Every monetary value — in the database, over HTTP, and in the React tree — is an **integer count of minor units** (cents). `$12.34` is `1234`.
+The ledger stores integer amounts. For example, ₹12.34 is 1,234 paise. The [shared money helpers](shared/src/money.ts) parse decimal strings and round to the precision of the selected currency. The JSON API expects whole minor units. CSV files use decimal amounts in major units.
 
-```js
-0.1 + 0.2 + 0.3 === 0.6; // false — 0.6000000000000001
-```
+Changing the account currency can rescale amounts when the two currencies have different precision. The [currency service](server/src/modules/auth/currency.service.ts) applies no exchange rate.
 
-A ledger that cannot reconcile is a broken ledger, and float drift compounds across every sum. The API **rejects** fractional amounts rather than silently rounding them, so a client bug surfaces as a `422` instead of a cent that quietly disappears. Parsing is digit-wise (`shared/src/money.ts`) because `Math.round(12.345 * 100)` is subject to the very error the design exists to avoid.
+### Sessions and token rotation
 
-### Auth: short-lived access tokens, rotating refresh tokens, reuse detection
-
-| Concern          | Approach                                                                 |
-| ---------------- | ------------------------------------------------------------------------ |
-| Password storage | Argon2id (19 MiB, t=2, p=1) — memory-hard, no bcrypt 72-byte truncation  |
-| Access token     | 15-minute JWT, held **in memory** on the client, never in `localStorage` |
-| Refresh token    | 30-day `httpOnly` cookie, `SameSite=Strict`, scoped to `/api/auth`       |
-| Rotation         | Single-use: each refresh issues a new pair and revokes the old           |
-| Theft response   | Replaying a rotated token revokes the **whole session family**           |
-| Storage          | Only a SHA-256 digest of the token `jti` is persisted                    |
-
-Anything in `localStorage` is readable by any script on the page, so one XSS bug hands over a session. Keeping the access token in a module variable puts it out of reach, and the durable half of the session lives in a cookie the page cannot read at all.
-
-The refresh cookie is **not** accepted as request authorisation — only the `Authorization` header is. Because browsers attach cookies automatically but not headers, the API is CSRF-safe by construction.
-
-Rotation and parallel data fetching would collide (five dashboard queries → five concurrent refreshes → four replays of a rotated token → session killed as suspected theft), so the client collapses concurrent refreshes into a **single in-flight promise** (`client/src/lib/api.ts`).
+- The server hashes passwords with Argon2id. The browser keeps its access token in memory. The default access lifetime is 15 minutes.
+- The refresh token uses an HTTP-only cookie scoped to `/api/auth` with a default lifetime of 30 days. The [auth routes](server/src/modules/auth/auth.routes.ts) use SameSite=Lax in development. Production enables Secure and defaults to SameSite=Strict.
+- The server stores a digest of the refresh token identifier. Each refresh rotates the token. Reuse of a rotated token revokes the session family.
+- The [API client](client/src/lib/api.ts) shares one pending refresh across concurrent requests. This prevents multiple dashboard requests from reusing the same refresh token.
 
 ### Aggregation in the database, not in Node
 
-The previous version loaded every transaction into the API process and summed it in JavaScript. That is O(n) documents over the wire and O(n) memory for a single number. All reporting now runs as MongoDB aggregation pipelines — `$group`, `$lookup` after grouping, `$dateTrunc` for time buckets — returning a handful of rows regardless of ledger size.
+The [analytics service](server/src/modules/analytics/analytics.service.ts) uses MongoDB aggregation pipelines for totals, category breakdowns and time series. It groups transactions before looking up category names and buckets dates with `$dateTrunc`.
 
 Budget spend is **computed at read time**, never denormalised onto the budget document. A stored counter must be updated on every transaction create, edit, delete, category move and date change; miss one path and the number is silently wrong forever — which, for a budget, is worse than useless.
 
 ### Indexes follow the queries
 
-Every query is scoped to one user, so `user` leads each compound index and the second field is whatever is then filtered or sorted on. The default listing (`user` + `occurredAt desc`) is satisfied entirely from the index with no in-memory sort stage.
+[Transaction indexes](server/src/modules/transactions/transaction.model.ts) start with the user ID and support date, type, category, tag and recurrence queries.
 
 Pagination sorts include `_id` as a tiebreaker — without it, two transactions sharing a date can swap places between page 1 and page 2, so a record is shown twice or skipped.
 
 ### One schema, validated on both sides
 
-`@savoney/shared` holds the Zod schemas. The server validates requests against them; the client drives its forms from the same objects via `@hookform/resolvers`; the OpenAPI document at `/api/docs` is **generated** from them. The published contract cannot drift from the behaviour, because there is only one definition.
+`@savoney/shared` holds the Zod schemas. The server validates requests against them; the client drives its forms from the same objects via `@hookform/resolvers`; the OpenAPI document at `/api/docs` is **generated** from them. Route definitions and OpenAPI registrations still need to stay in sync.
 
 ### Other things that mattered
 
 - **Fail-fast config** — the process refuses to boot on an invalid environment, and rejects a production start where the two JWT secrets match or a `localhost` CORS origin is configured
-- **`sanitizeFilter` stays on** — operator objects built by application code are marked with `mongoose.trusted()`; raw request input can never inject `$ne`
-- **ReDoS-safe search** — user input is escaped before reaching `$regex`; substring search is deliberate (a `$text` index cannot match `"groc"` against `"Groceries"`)
-- **CSV injection defused** — exported cells starting `=`, `+`, `-` or `@` are prefixed, so a transaction title cannot execute as a formula in Excel
+- **Search** — the API escapes the search string before matching it against titles, notes and tags
+- **CSV** — the [CSV utility](server/src/lib/csv.ts) handles quoting and prefixes formula-like cells before export
 - **Recurrence without a scheduler** — due occurrences are materialised lazily on read, bounded twice over; no cron to operate or keep in sync across replicas
 - **Graceful shutdown** — SIGTERM drains in-flight requests before closing the database, so a rolling deploy doesn't abort a write mid-flight
 - **Accessibility** — money and status never rely on colour alone; native `<dialog>` for real focus trapping; `aria-sort` on sortable columns; visible focus rings; `prefers-reduced-motion` respected
@@ -126,31 +110,33 @@ Routes stay thin: parse and validate, delegate to a service, shape a response. S
 
 ## Quick start
 
-**Requirements:** Node 20.11+ and a MongoDB instance (local or Atlas).
+Use Node.js 22.12+ with npm and a dedicated MongoDB instance. The [CI workflow](.github/workflows/ci.yml) uses Node 22.
 
 ```bash
-git clone <your-repo-url> savoney && cd savoney
-npm install
-
+git clone https://github.com/ujjawal-bansal/Savoney.git
+cd Savoney
+npm ci
 cp server/.env.example server/.env
-# Generate two different secrets and paste them in:
-node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
-
-npm run seed     # optional: a demo account with a year of history
-npm run dev      # API on :4000, client on :5173
 ```
 
-Then open **http://localhost:5173**.
+Set `MONGO_URI` in `server/.env`. The example uses a local database on port 27017. Set `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` to different random values of at least 32 characters. Run this command twice to generate them locally.
 
-The seed creates a demo login — `demo@savoney.app` / `savoney-demo-2026` — with 400+ transactions across 12 categories, budgets in every state, and part-funded goals.
+```bash
+node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+```
 
-> Port **4000**, not 5000: macOS binds 5000 to the AirPlay Receiver, which answers requests with a `403` and makes the API look broken.
+Run `npm run dev` at the repository root. Open [the dashboard](http://localhost:5173) and check [API readiness](http://localhost:4000/api/ready). Vite proxies `/api` to port 4000.
+
+For a demo account, run `npm run seed` against a development database. This replaces the existing demo account's sample records and refresh tokens. Use the local sign-in details printed by the seed script to explore a year of transactions, budgets and savings goals.
 
 ### With Docker
 
+[Compose](docker-compose.yml) runs MongoDB, the production API and the client behind Nginx. Create a separate `.env` in the repository root. Set `MONGO_PASSWORD` to a URL-safe random value, provide distinct `JWT_ACCESS_SECRET` and `JWT_REFRESH_SECRET` values, and set `CORS_ORIGINS` to the actual browser origin.
+
+**Set the origin explicitly.** Compose defaults to `http://localhost:8080`, which [production validation](server/src/config/env.ts) rejects. For a local container check, use `CORS_ORIGINS=http://127.0.0.1:8080` and open that exact address. Use HTTPS to test production session cookies. The Vite setup above is the simplest way to test sign-in locally.
+
 ```bash
-cp .env.docker.example .env    # fill in MONGO_PASSWORD and both JWT secrets
-docker compose up --build      # http://localhost:8080
+docker compose up --build
 ```
 
 ### Deploying
@@ -164,22 +150,22 @@ Render blueprint in [`render.yaml`](render.yaml); step-by-step guide in
 
 Run from the repository root.
 
-| Command             | What it does                                                    |
-| ------------------- | --------------------------------------------------------------- |
-| `npm run dev`       | Shared build, then API and client together                      |
-| `npm run build`     | Build all three workspaces                                      |
-| `npm test`          | Server and client test suites                                   |
-| `npm run typecheck` | Typecheck every workspace                                       |
-| `npm run lint`      | ESLint across the monorepo                                      |
-| `npm run format`    | Prettier write                                                  |
-| `npm run seed`      | Reseed the demo account (`-- --keep` to preserve existing data) |
-| `npm run verify`    | format + lint + typecheck + test + build — what CI runs         |
+| Command             | What it does                                   |
+| ------------------- | ---------------------------------------------- |
+| `npm run dev`       | Shared build, then API and client together     |
+| `npm run build`     | Build all three workspaces                     |
+| `npm test`          | Server and client test suites                  |
+| `npm run typecheck` | Typecheck every workspace                      |
+| `npm run lint`      | ESLint across the monorepo                     |
+| `npm run format`    | Prettier write                                 |
+| `npm run seed`      | Reseed the demo account                        |
+| `npm run verify`    | Format check, lint, typecheck, tests and build |
 
 ---
 
 ## Testing
 
-**230 tests.** The server suite runs against a real in-memory MongoDB (`mongodb-memory-server`) — real aggregation pipelines, real indexes, real unique constraints. A mocked Mongoose would happily pass tests for pipelines that cannot actually run.
+The server suite runs against a real in-memory MongoDB (`mongodb-memory-server`) — real aggregation pipelines, real indexes, real unique constraints. A mocked Mongoose would happily pass tests for pipelines that cannot actually run.
 
 ```bash
 npm test                              # everything
@@ -201,7 +187,7 @@ What is actually covered:
 
 ## API
 
-Interactive docs — generated from the same Zod schemas the routes validate against — are served at **`/api/docs`**, with the raw document at `/api/openapi.json`.
+When `ENABLE_DOCS=true` (the default), Swagger UI is served at `/api/docs` and the raw document at `/api/openapi.json`.
 
 |                                                            |                                                   |
 | ---------------------------------------------------------- | ------------------------------------------------- |
@@ -214,7 +200,7 @@ Interactive docs — generated from the same Zod schemas the routes validate aga
 | `GET /api/analytics/summary` · `breakdown` · `trend`       | Reporting                                         |
 | `GET /api/health` · `/api/ready`                           | Liveness and readiness                            |
 
-All amounts are integer minor units. `$12.34` is `{"amountMinor": 1234}`.
+Collection routes support listing and creation. Use `/:id` for PATCH and DELETE. The [auth router](server/src/modules/auth/auth.routes.ts) also exposes logout across devices, password recovery, currency changes, data reset and account deletion. Production password recovery requires `SMTP_URL` and a browser-facing `APP_URL`.
 
 ---
 
