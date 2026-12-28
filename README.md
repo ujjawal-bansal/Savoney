@@ -12,7 +12,7 @@ A personal finance platform for tracking income, spending, budgets and savings g
 
 ## Live demo
 
-**[Open Savoney](https://savoney-web.onrender.com/)** · [API docs](https://savoney-web.onrender.com/api/docs/) · [Service status](https://savoney-web.onrender.com/api/ready)
+**[Open Savoney](https://savoney-web.onrender.com/)** · [Architecture](#architecture) · [API docs](https://savoney-web.onrender.com/api/docs/) · [Service status](https://savoney-web.onrender.com/api/ready)
 
 Sign in with the shared demo account to explore a year of sample transactions, five budgets and three savings goals.
 
@@ -32,6 +32,47 @@ Sign in with the shared demo account to explore a year of sample transactions, f
 - **Analytics** — aggregated totals, savings rate, period-over-period deltas, category breakdowns and bucketed trends over any date range
 - **CSV import/export** — export the ledger and import transactions with row-level error reporting
 - **Accounts** — registration, rotating sessions, password change, global sign-out, password recovery with optional SMTP delivery, data reset and account deletion
+
+---
+
+## Architecture
+
+The React dashboard runs in the browser. Render serves the Vite build and forwards requests under `/api/*` to Express on the same origin. Solid arrows trace a request. Dotted arrows show which parts of the app use the shared TypeScript package.
+
+```mermaid
+flowchart TD
+    accTitle: Savoney application architecture
+    accDescr: The browser sends API requests through the Render static site to Express. Domain services use Mongoose to access MongoDB Atlas. The client and server share Zod schemas, types and money helpers.
+
+    client["React 19 dashboard<br/>Browser · TanStack Query"]
+    web["Render static site<br/>savoney-web"]
+    api["Render web service<br/>savoney-api · Express 5"]
+    services["Domain services<br/>Ledger · Budgets · Goals<br/>Accounts · Analytics"]
+    models["Mongoose 9 models"]
+    db[("MongoDB Atlas<br/>savoney")]
+    shared["@savoney/shared<br/>Zod schemas and types<br/>Money helpers"]
+
+    client -->|"HTTPS /api/*"| web
+    web -->|"Proxy"| api
+    api -->|"Authenticate and validate"| services
+    services --> models
+    models -->|"Queries and aggregations"| db
+    client -.->|"Imports"| shared
+    api -.->|"Imports"| shared
+
+    classDef ui fill:#e0f2fe,stroke:#0284c7,color:#0c4a6e
+    classDef server fill:#ede9fe,stroke:#7c3aed,color:#4c1d95
+    classDef storage fill:#d1fae5,stroke:#059669,color:#064e3b
+    classDef library fill:#fef3c7,stroke:#d97706,color:#78350f
+    class client,web ui
+    class api,services,models server
+    class db storage
+    class shared library
+```
+
+When you save an expense, the [API client](client/src/lib/api.ts) sends a bearer token with `POST /api/transactions`. The [route](server/src/modules/transactions/transaction.routes.ts) authenticates the request and validates the input. The [transaction service](server/src/modules/transactions/transaction.service.ts) checks that the category belongs to the signed-in user, then saves the expense through Mongoose.
+
+The [error handler](server/src/middleware/error-handler.ts) returns a `requestId` that links each error to its server log. Unexpected failures return a generic HTTP 500 response.
 
 ---
 
@@ -76,47 +117,6 @@ Pagination sorts include `_id` as a tiebreaker — without it, two transactions 
 - **Recurrence without a scheduler** — due occurrences are materialised lazily on read, bounded twice over; no cron to operate or keep in sync across replicas
 - **Graceful shutdown** — SIGTERM drains in-flight requests before closing the database, so a rolling deploy doesn't abort a write mid-flight
 - **Accessibility** — money and status never rely on colour alone; native `<dialog>` for real focus trapping; `aria-sort` on sortable columns; visible focus rings; `prefers-reduced-motion` respected
-
----
-
-## Architecture
-
-```
-┌──────────────────────────────────────────────────────────────┐
-│  client/  React 19 · Vite · Tailwind v4 · TanStack Query      │
-│                                                              │
-│  pages/          route-level screens                         │
-│  features/       one folder per domain: hooks + components    │
-│  components/ui/  design-system primitives                     │
-│  lib/api.ts      fetch wrapper · single-flight token refresh  │
-└───────────────────────────┬──────────────────────────────────┘
-                            │  JSON over HTTP
-                            │  Bearer access token
-                            │  httpOnly refresh cookie → /api/auth
-┌───────────────────────────┴──────────────────────────────────┐
-│  server/  Express 5 · Mongoose 9 · Zod · Pino                 │
-│                                                              │
-│  routes  →  validate(schema)  →  service  →  model            │
-│                    │               │                          │
-│              req.validated    business logic,                 │
-│              (typed, safe)    aggregations                    │
-│                                                              │
-│  middleware/  authenticate · validate · rate-limit · errors   │
-│  modules/     auth · transactions · categories · budgets ·    │
-│               goals · analytics                               │
-└───────────────────────────┬──────────────────────────────────┘
-                            │
-                     ┌──────┴───────┐
-                     │  MongoDB 8   │
-                     └──────────────┘
-
-┌──────────────────────────────────────────────────────────────┐
-│  shared/  @savoney/shared — imported by BOTH sides            │
-│  Zod schemas · inferred types · integer-money utilities        │
-└──────────────────────────────────────────────────────────────┘
-```
-
-Routes stay thin: parse and validate, delegate to a service, shape a response. Services hold the business logic and own all database access. Handlers fail by `throw`ing an `ApiError`; one error middleware decides how every failure reaches the client, and anything unrecognised becomes a generic 500 with a `requestId` that ties the user's report to the real stack trace.
 
 ---
 
