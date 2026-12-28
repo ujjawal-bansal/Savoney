@@ -10,6 +10,18 @@ A personal finance platform for tracking income, spending, budgets and savings g
   <img alt="MongoDB" src="https://img.shields.io/badge/MongoDB-8-47a248?logo=mongodb&logoColor=white">
 </p>
 
+## Live demo
+
+**[Open Savoney](https://savoney-web.onrender.com/)** · [API docs](https://savoney-web.onrender.com/api/docs/) · [Service status](https://savoney-web.onrender.com/api/ready)
+
+Sign in with the shared demo account to explore a year of sample transactions, five budgets and three savings goals.
+
+| Email              | Password            |
+| ------------------ | ------------------- |
+| `demo@savoney.app` | `savoney-demo-2026` |
+
+> **Use sample data only.** Anyone with the demo login can see and edit the records. After a period of inactivity, the first visit can take about a minute while the API starts.
+
 ---
 
 ## What it does
@@ -139,10 +151,13 @@ For a demo account, run `npm run seed` against a development database. This repl
 docker compose up --build
 ```
 
-### Deploying
+## Deployment
 
-Render blueprint in [`render.yaml`](render.yaml); step-by-step guide in
-[DEPLOYMENT.md](DEPLOYMENT.md).
+The live app runs on Render. A static site serves the React dashboard and forwards `/api/*` to the Express web service. This keeps the refresh cookie on the same origin as the dashboard. MongoDB Atlas stores the data.
+
+To deploy your own instance, follow the [deployment guide](DEPLOYMENT.md) and use the [Render Blueprint](render.yaml). The guide also covers hosting the frontend on Vercel with the API on Render.
+
+Email password resets are disabled on the live site. To enable them on your own deployment, configure `SMTP_URL`, `MAIL_FROM` and the public `APP_URL`.
 
 ---
 
@@ -187,7 +202,7 @@ What is actually covered:
 
 ## API
 
-When `ENABLE_DOCS=true` (the default), Swagger UI is served at `/api/docs` and the raw document at `/api/openapi.json`.
+When `ENABLE_DOCS=true` (the default), the API serves [Swagger UI](https://savoney-web.onrender.com/api/docs/) at `/api/docs/` and the [OpenAPI document](https://savoney-web.onrender.com/api/openapi.json) at `/api/openapi.json`.
 
 |                                                            |                                                   |
 | ---------------------------------------------------------- | ------------------------------------------------- |
